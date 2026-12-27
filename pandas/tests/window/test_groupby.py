@@ -130,6 +130,476 @@ class TestRolling:
         expected.index = expected_index
         tm.assert_frame_equal(result, expected)
 
+    @pytest.mark.parametrize("func", ["cov", "corr"])
+    def test_rolling_nonfinite_pairs(self, func):
+        # GH 73279
+        x = pd.Series([1.0, 2.0, np.nan, 4.0, 5.0, 6.0, 7.0, 8.0], name="x")
+        y = pd.Series([1.0, 2.0, 3.0, np.inf, 4.0, 6.0, 9.0, 7.0], name="y")
+        grouped = x.groupby([0, 1] * 4)
+        result = getattr(grouped.rolling(3, min_periods=2), func)(y)
+        expected = pd.concat(
+            {
+                key: getattr(group.rolling(3, min_periods=2), func)(
+                    y.loc[group.index]
+                ).reindex(x.index)
+                for key, group in grouped
+            }
+        )
+        tm.assert_series_equal(result, expected, check_exact=True)
+
+    @pytest.mark.parametrize("func, value", [("corr", 1.0), ("cov", 8.0)])
+    @pytest.mark.parametrize("sort", [True, False])
+    @pytest.mark.parametrize("as_frame", [True, False])
+    def test_rolling_corr_cov_interleaved_groups(self, func, value, sort, as_frame):
+        # GH 73279
+        df = pd.DataFrame({"g": ["b", "a", "b"], "x": [1.0, 9.0, 5.0]})
+        other = pd.Series([1.0, 0.0, 5.0], name="x")
+        target = df.groupby("g", sort=sort)
+        if as_frame:
+            other = other.to_frame()
+        else:
+            target = target["x"]
+
+        result = getattr(target.rolling(2), func)(other)
+
+        groups = ["a", "b"] if sort else ["b", "a"]
+        index = pd.MultiIndex.from_product([groups, df.index], names=["g", None])
+        expected = pd.Series(np.nan, index=index, name="x")
+        expected.loc[("b", 2)] = value
+        if as_frame:
+            tm.assert_frame_equal(result, expected.to_frame())
+        else:
+            tm.assert_series_equal(result, expected)
+
+    @pytest.mark.parametrize("rows", [[3, 1, 0, 2], [2, 0], [0, 2, 3]])
+    def test_rolling_cov_align_other(self, rows):
+        # GH 73279
+        df = pd.DataFrame({"g": ["b", "a", "b", "a"], "x": [1.0, 9.0, 5.0, 3.0]})
+        other = pd.Series([1.0, 0.0, 5.0, 3.0], name="x").iloc[rows]
+        result = df.groupby("g")["x"].rolling(2).cov(other)
+
+        expected = pd.concat(
+            {
+                key: group.rolling(2).cov(other.reindex(group.index)).reindex(df.index)
+                for key, group in df.groupby("g")["x"]
+            },
+            names=["g"],
+        )
+        tm.assert_series_equal(result, expected)
+
+    @pytest.mark.parametrize("func", ["corr", "cov"])
+    @pytest.mark.parametrize("groups", [["b", "a", "b"], ["b", "b", "b"]])
+    def test_rolling_extra_labels(self, func, groups):
+        # GH 73279
+        df = pd.DataFrame({"g": groups, "x": [1.0, 9.0, 5.0]}, index=[0, 2, 4])
+        other = pd.Series([5.0, 7.0, 1.0, 9.0], index=[4, 1, 0, 2], name="x")
+        result = getattr(df.groupby("g")["x"].rolling(2), func)(other)
+
+        expected = pd.concat(
+            {
+                key: getattr(group.rolling(2), func)(
+                    other.reindex(group.index)
+                ).reindex([0, 2, 4, 1])
+                for key, group in df.groupby("g")["x"]
+            },
+            names=["g"],
+        )
+        tm.assert_series_equal(result, expected)
+
+    def test_rolling_cov_extra_labels_pairwise(self):
+        # GH 73279
+        df = pd.DataFrame({"g": ["b", "a", "b"], "x": [1.0, 9.0, 5.0]})
+        other = pd.DataFrame(
+            {"x": [1.0, 5.0, 8.0], "y": [5.0, 1.0, 0.0]}, index=[0, 2, 3]
+        )
+        result = df.groupby("g")[["x"]].rolling(2).cov(other, pairwise=True)
+        index = pd.MultiIndex.from_product(
+            [["a", "b"], [0, 1, 2, 3], ["x", "y"]], names=["g", None, None]
+        )
+        expected = pd.DataFrame({"x": np.nan}, index=index)
+        expected.loc[("b", 2, "x"), "x"] = 8.0
+        expected.loc[("b", 2, "y"), "x"] = -8.0
+        tm.assert_frame_equal(result, expected)
+
+    @pytest.mark.parametrize("func", ["corr", "cov"])
+    @pytest.mark.parametrize("sort", [True, False])
+    @pytest.mark.parametrize(
+        "labels",
+        [
+            [1, 2],
+            [1, 2, 1],
+            [1, 1, 1, 3, 3],
+            [1, 1, 1, 2, 2, 2],
+            [1, 1, 2, 2, 2, 2],
+            [2, 1, 2, 1, 2, 2],
+            [3, 1, 4, 1, 3],
+        ],
+    )
+    @pytest.mark.parametrize(
+        "window, kwargs",
+        [("rolling", {"window": 2}), ("expanding", {}), ("ewm", {"alpha": 0.5})],
+    )
+    def test_mismatched_duplicates(self, func, sort, labels, window, kwargs):
+        # GH 73279
+        df = pd.DataFrame(
+            {"g": ["b", "a", "b", "a"], "x": [1.0, 9.0, 5.0, 3.0]},
+            index=[1, 1, 2, 2],
+        )
+        other = pd.Series(np.arange(len(labels), dtype=float), index=labels, name="x")
+        grouped = getattr(df.groupby("g", sort=sort)["x"], window)(**kwargs)
+        result = getattr(grouped, func)(other)
+
+        # Each match belongs to the group of the left row, even when two
+        # groups share a label.
+        joined = df.join(other.rename("y"), how="left")
+        extra = other.index[~other.index.isin(df.index)]
+        parts = {}
+        for key, group in joined.reset_index(drop=True).groupby("g", sort=sort):
+            values = getattr(getattr(group.x, window)(**kwargs), func)(group.y)
+            parts[key] = values.reindex(range(len(joined) + len(extra))).set_axis(
+                joined.index.append(extra)
+            )
+        expected = pd.concat(parts, names=["g"]).rename("x")
+        tm.assert_series_equal(result, expected)
+
+    @pytest.mark.parametrize("func", ["corr", "cov"])
+    def test_rolling_shuffled_duplicate_labels(self, func):
+        # GH 73279: matches keep their original order within each left row.
+        df = pd.DataFrame(
+            {"g": ["b", "a", None, "b", "a"], "x": [3.0, 1.0, 0.0, 4.0, 9.0]},
+            index=[2, 1, 3, 1, 2],
+        )
+        other = pd.Series(
+            [7.0, 8.0, 1.0, 0.0, 4.0, 2.0], index=[1, 3, 2, 1, 2, 1], name="y"
+        )
+        result = getattr(df.groupby("g")["x"].rolling(3, center=True), func)(other)
+        joined = df.join(other, how="left")
+        expected = pd.concat(
+            {
+                key: getattr(group.x.rolling(3, center=True), func)(group.y)
+                .reindex(range(len(joined)))
+                .set_axis(joined.index)
+                for key, group in joined.reset_index(drop=True).groupby("g")
+            },
+            names=["g"],
+        )
+        tm.assert_series_equal(result, expected, check_exact=True)
+
+    @pytest.mark.parametrize("func", ["cov", "corr"])
+    @pytest.mark.parametrize("pairwise", [False, True])
+    @pytest.mark.parametrize(
+        "window, center, closed",
+        [
+            (3, False, None),
+            ("3s", False, None),
+            ("2s", False, "left"),
+            ("4s", True, "both"),
+            ("3s", True, "neither"),
+            ("0s", False, None),
+            (pd.Timedelta.max, False, "both"),
+        ],
+    )
+    @pytest.mark.parametrize("other_col", ["x", "z"])
+    def test_rolling_duplicate_frame(
+        self, func, pairwise, window, center, closed, other_col
+    ):
+        # GH 73279: one group runs backwards, with ties in both groups.
+        df = pd.DataFrame(
+            {
+                "g": ["a", "b", "a", "b", "a", "b"],
+                "x": [1.0, 2.0, 4.0, 7.0, 5.0, 6.0],
+                "y": [3.0, 1.0, np.nan, 4.0, 8.0, 9.0],
+            },
+            index=pd.to_datetime([0, 3, 1, 1, 3, 0], unit="s", utc=True),
+        )
+        other = pd.DataFrame(
+            {
+                other_col: [2.0, 1.0, 4.0, 9.0, 3.0, 6.0],
+                "y": [3.0, 7.0, 1.0, 6.0, 2.0, 8.0],
+            },
+            index=pd.to_datetime([1, 0, 3, 1, 0, 1], unit="s", utc=True),
+        )
+
+        def calculate(left, right):
+            grouped = left.groupby("g").rolling(window, center=center, closed=closed)
+            return getattr(grouped, func)(right, pairwise=pairwise)
+
+        if window == pd.Timedelta.max:
+            df.index = df.index.as_unit("ns")
+            other.index = other.index.as_unit("ns")
+        result = calculate(df, other)
+        # Explicitly expand matches in left-row order before grouping.
+        left = df.take([0, 0, 1, 2, 2, 2, 3, 3, 3, 4, 5, 5])
+        right = other.take([1, 4, 2, 0, 3, 5, 0, 3, 5, 2, 1, 4])
+        expected = calculate(left, right)
+        tm.assert_frame_equal(result, expected, check_exact=True)
+
+    @pytest.mark.parametrize("aligned", [False, True])
+    def test_rolling_duplicate_retained_na_group(self, aligned):
+        # GH 73279: the NA group has rows even when absent from grouper.indices.
+        x = pd.Series([1.0, 5.0, 2.0, 8.0], index=[0, 0, 1, 1], name="x")
+        y = pd.Series([1.0, 4.0, 3.0], index=[0, 0, 1], name="x")
+        keys = pd.Categorical(["a", None, "a", None], categories=["a", "b"])
+        if aligned:
+            x = x.take([0, 0, 1, 1, 2, 3])
+            keys = keys.take([0, 0, 1, 1, 2, 3])
+            y = y.take([0, 1, 0, 1, 2, 2])
+        result = x.groupby(keys, observed=False, dropna=False).rolling(2).cov(y)
+        groups = pd.CategoricalIndex(["a", "b", None], categories=["a", "b"])
+        index = pd.MultiIndex.from_product([groups, [0, 0, 0, 0, 1, 1]])
+        expected = pd.Series(np.nan, index=index, name="x")
+        expected.iloc[[1, 4, 15, 17]] = [0.0, -0.5, 0.0, -1.5]
+        tm.assert_series_equal(result, expected)
+
+    @pytest.mark.parametrize("keys", [["g"], ["g", "h"]])
+    @pytest.mark.parametrize("duplicates", [False, True])
+    def test_rolling_cov_unused_categories(self, keys, duplicates):
+        # GH 73279
+        df = pd.DataFrame(
+            {
+                "g": pd.Categorical(["b", "a", "b"], categories=["a", "b", "c"]),
+                "h": [1, 2, 1],
+                "x": [1.0, 9.0, 5.0],
+            }
+        )
+        other = df.x.iloc[[0, 0, 1, 2]] if duplicates else df.x
+        grouped = df.groupby(keys, observed=False, sort=False)
+        result = grouped.x.rolling(2).cov(other)
+
+        groups = grouped.size().index
+        index = pd.MultiIndex.from_arrays(
+            [groups.get_level_values(k).repeat(len(other)) for k in keys]
+            + [np.tile(other.index, len(groups))]
+        )
+        expected = pd.Series(np.nan, index=index, name="x")
+        expected.iloc[len(other) - 1] = 8.0
+        if duplicates:
+            expected.iloc[1] = 0.0
+        tm.assert_series_equal(result, expected)
+
+    @pytest.mark.parametrize("left, right", [("x", "s"), ("s", "x"), ("s", "s")])
+    def test_rolling_cov_no_numeric_pairs(self, left, right):
+        # GH 73279
+        df = pd.DataFrame({"g": ["b", "a", "b"], "x": [1, 2, 3], "s": list("abc")})
+        result = (
+            df.groupby("g")[[left]]
+            .rolling(2)
+            .cov(df[[right]], numeric_only=True, pairwise=True)
+        )
+        columns = df[[left]].select_dtypes("number").columns
+        pairs = df[[right]].select_dtypes("number").columns
+        index = pd.MultiIndex.from_product(
+            [["a", "b"], df.index, pairs], names=["g", None, None]
+        )
+        expected = pd.DataFrame(index=index, columns=columns, dtype=float)
+        tm.assert_frame_equal(result, expected)
+
+    def test_rolling_duplicate_matches_with_dropped_group(self):
+        # GH 73279: dropped matches must not shift the following group's window.
+        df = pd.DataFrame({"g": ["b", None, "a", "b"], "x": [1.0, 9.0, 3.0, 5.0]})
+        other = pd.Series(
+            [1.0, 3.0, 9.0, 7.0, 2.0, 5.0], index=[0, 0, 1, 1, 2, 3], name="x"
+        )
+        rolling = df.groupby("g", sort=False)["x"].rolling(2)
+        index = pd.MultiIndex.from_product([["b", "a"], other.index], names=["g", None])
+        expected = pd.Series(np.nan, index=index, name="x")
+        expected.iloc[[1, 5]] = [0.0, 4.0]
+        tm.assert_series_equal(rolling.cov(other), expected)
+        tm.assert_series_equal(rolling.cov(other), expected)
+
+    @pytest.mark.parametrize("func", ["cov", "corr"])
+    def test_rolling_on_other_original_index(self, func):
+        # GH 73279
+        df = pd.DataFrame(
+            {
+                "g": ["b", "a", "b", "a"],
+                "t": pd.date_range("2020", periods=4),
+                "x": [1.0, 9.0, 5.0, 3.0],
+            },
+            index=[4, 3, 2, 1],
+        )
+        grouped = df.groupby("g")
+        result = getattr(grouped.rolling("3D", on="t")["x"], func)(df.x)
+        expected = pd.concat(
+            {
+                key: getattr(group.rolling("3D", on="t")["x"], func)(group.x).reindex(
+                    df.index
+                )
+                for key, group in grouped
+            },
+            names=["g"],
+        )
+        tm.assert_series_equal(result, expected)
+
+    @pytest.mark.parametrize("func", ["corr", "cov"])
+    def test_rolling_on_other_index_mismatch(self, func):
+        # GH 73279, GH 62937
+        df = pd.DataFrame(
+            {
+                "g": ["a", "b", "a"],
+                "t": pd.date_range("2020", periods=3),
+                "x": [1.0, 2.0, 3.0],
+            }
+        )
+        grouped = df.groupby("g").rolling("3D", on="t")["x"]
+        with pytest.raises(ValueError, match="'other' must have the same index"):
+            getattr(grouped, func)(df.x.iloc[::-1])
+
+    def test_rolling_pairwise_repeated_dates(self):
+        # GH 73279
+        dates = pd.date_range("2025-01-01", periods=3)
+        df = pd.DataFrame({"g": ["b", "a", "b"], "x": [1.0, 9.0, 5.0]}, index=dates)
+        labels = dates.take([0, 0, 2])
+        other = pd.DataFrame({"y": [1.0, 3.0, 5.0], "z": [5.0, 3.0, 1.0]}, index=labels)
+        result = df.groupby("g")[["x"]].rolling("3D").cov(other, pairwise=True)
+
+        index = pd.MultiIndex.from_product(
+            [["a", "b"], dates.take([0, 0, 1, 2]), ["y", "z"]], names=["g", None, None]
+        )
+        expected = pd.DataFrame({"x": np.nan}, index=index)
+        expected.iloc[[10, 11, 14, 15], 0] = [0.0, 0.0, 4.0, -4.0]
+        tm.assert_frame_equal(result, expected)
+
+    @pytest.mark.parametrize("levels", ["subset", "reversed", "partial"])
+    def test_rolling_cov_align_levels(self, levels):
+        # GH 73279
+        idx = pd.MultiIndex.from_tuples(
+            [("b", 1), ("a", 1), ("b", 2)], names=["g", "t"]
+        )
+        x = pd.Series([1.0, 9.0, 5.0], index=idx)
+        other = pd.Series([1.0, 5.0], index=pd.Index([1, 2], name="t"))
+        if levels == "reversed":
+            other = x.swaplevel()
+        elif levels == "partial":
+            other.index = pd.MultiIndex.from_tuples(
+                [(1, "p"), (2, "q")], names=["t", "label"]
+            )
+        result = x.groupby(level="g").rolling(2).cov(other)
+        rows = idx.join(other.index, how="left")
+        expected = pd.concat(
+            [
+                pd.Series([np.nan] * 3, index=rows),
+                pd.Series([np.nan, np.nan, 8.0], index=rows),
+            ],
+            keys=["a", "b"],
+            names=["g"],
+        )
+        tm.assert_series_equal(result, expected)
+
+    @pytest.mark.parametrize("labels", [[1, 3, 2], [3, 2, 1]])
+    def test_rolling_cov_reordered_level(self, labels):
+        # GH 73279: the join order can differ from the window order.
+        x = pd.Series([1.0, 9.0, 5.0], index=pd.Index([1, 2, 3], name="t"))
+        idx = pd.MultiIndex.from_product([labels, ["p"]], names=["t", "tag"])
+        other = x.reindex(labels).set_axis(idx)
+        result = x.groupby(["a", "b", "a"]).rolling(2).cov(other)
+        expected = pd.concat([pd.Series(np.nan, index=idx)] * 2, keys=["a", "b"])
+        expected.loc[("a", 3, "p")] = 8.0
+        tm.assert_series_equal(result, expected)
+
+    def test_rolling_cov_pairwise_all_keys_missing(self):
+        # GH 73279
+        df = pd.DataFrame({"g": [None, None], "x": [1.0, 2.0]})
+        other = df[["x"]].rename(columns={"x": "y"})
+        result = df.groupby("g").rolling(2).cov(other, pairwise=True)
+        index = pd.MultiIndex.from_product(
+            [df.groupby("g").size().index, df.index, other.columns],
+            names=["g", None, None],
+        )
+        expected = pd.DataFrame(index=index, columns=["x"], dtype=float)
+        tm.assert_frame_equal(result, expected)
+
+    def test_rolling_cov_broadcast_to_more_levels(self):
+        # GH 73279
+        x = pd.Series([1.0, 9.0, 5.0], index=pd.Index([1, 2, 3], name="t"))
+        idx = pd.MultiIndex.from_tuples(
+            [(1, "p"), (1, "q"), (2, "p"), (3, "q")], names=["t", "tag"]
+        )
+        other = pd.Series([1.0, 2.0, 9.0, 5.0], index=idx)
+        result = x.groupby(["b", "a", "b"]).rolling(2).cov(other)
+        expected = pd.concat(
+            [
+                pd.Series(np.nan, index=idx),
+                pd.Series([np.nan, 0.0, np.nan, 6.0], index=idx),
+            ],
+            keys=["a", "b"],
+        )
+        tm.assert_series_equal(result, expected)
+
+    @pytest.mark.parametrize("explicit", [True, False])
+    def test_rolling_cov_hierarchical_axes(self, explicit):
+        # GH 73279
+        idx = pd.MultiIndex.from_tuples(
+            [("b", 1), ("a", 1), ("b", 2)], names=["g", "t"]
+        )
+        cols = pd.MultiIndex.from_tuples([("z", 2), ("a", 1)], names=["metric", "id"])
+        df = pd.DataFrame([[1.0, 5.0], [9.0, 0.0], [5.0, 1.0]], index=idx, columns=cols)
+        rolling = df.groupby(level="g").rolling(2)
+        result = rolling.cov(df, pairwise=True) if explicit else rolling.cov()
+        index = pd.MultiIndex.from_tuples(
+            [
+                (g, *row, *col)
+                for g in ["a", "b"]
+                for row in idx
+                for col in cols
+                if explicit or g == row[0]
+            ],
+            names=["g", *idx.names, *cols.names],
+        )
+        expected = pd.DataFrame(np.nan, index=index, columns=cols)
+        expected.iloc[-2:] = [[8.0, -8.0], [-8.0, 8.0]]
+        tm.assert_frame_equal(result, expected)
+
+    def test_rolling_cov_duplicate_index(self):
+        # GH 73279
+        df = pd.DataFrame({"g": ["b", "a", "b"], "x": [1.0, 9.0, 5.0]}, index=[2, 1, 2])
+        result = df.groupby("g")["x"].rolling(2).cov(df["x"])
+        index = pd.MultiIndex.from_product([["a", "b"], df.index], names=["g", None])
+        expected = pd.Series([np.nan] * 5 + [8.0], index=index, name="x")
+        tm.assert_series_equal(result, expected)
+
+    @pytest.mark.parametrize("single_group", [True, False])
+    def test_rolling_cov_interleaved_pairwise(self, single_group):
+        # GH 73279
+        df = pd.DataFrame(
+            {"g": ["b", "a", "b"], "x": [1.0, 9.0, 5.0], "y": [5.0, 0.0, 1.0]},
+            index=[5, 4, 3],
+        )
+        if single_group:
+            df = df.iloc[[0, 2]].reset_index(drop=True)
+        result = df.groupby("g")[["x"]].rolling(2).cov(df[["x", "y"]], pairwise=True)
+        index = pd.MultiIndex.from_product(
+            [sorted(df.g.unique()), df.index, ["x", "y"]], names=["g", None, None]
+        )
+        expected = pd.DataFrame({"x": np.nan}, index=index)
+        expected.iloc[-2:, 0] = [8.0, -8.0]
+        tm.assert_frame_equal(result, expected)
+
+    def test_rolling_cov_keep_missing_key(self):
+        # GH 73279
+        df = pd.DataFrame({"g": ["b", None, "b"], "x": [1.0, 9.0, 5.0]})
+        result = df.groupby("g", dropna=False)["x"].rolling(2).cov(df["x"])
+        index = pd.MultiIndex.from_product([["b", np.nan], df.index], names=["g", None])
+        expected = pd.Series(
+            [np.nan, np.nan, 8.0] + [np.nan] * 3, index=index, name="x"
+        )
+        tm.assert_series_equal(result, expected)
+
+    def test_rolling_cov_all_keys_missing(self):
+        # GH 73279
+        df = pd.DataFrame({"g": [None, None], "x": [1.0, 2.0]})
+        result = df.groupby("g")["x"].rolling(2).cov(df["x"])
+        expected = df.iloc[:0].groupby("g")["x"].rolling(2).cov(df["x"].iloc[:0])
+        tm.assert_series_equal(result, expected)
+
+    def test_rolling_corr_dropped_group_key(self):
+        # GH 73279
+        df = pd.DataFrame({"g": ["b", None, "b"], "x": [1.0, 9.0, 5.0]})
+        result = df.groupby("g")["x"].rolling(2).corr(df["x"])
+        index = pd.MultiIndex.from_product([["b"], df.index], names=["g", None])
+        expected = pd.Series([np.nan, np.nan, 1.0], index=index, name="x")
+        tm.assert_series_equal(result, expected)
+
     @pytest.mark.parametrize("f, expected_val", [["corr", 1], ["cov", 0.5]])
     def test_rolling_corr_cov_other_same_size_as_groups(self, f, expected_val):
         # GH 42915

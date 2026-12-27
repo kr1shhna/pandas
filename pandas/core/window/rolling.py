@@ -22,6 +22,7 @@ from typing import (
 
 import numpy as np
 
+from pandas._libs.algos import groupsort_indexer
 from pandas._libs.tslibs import (
     BaseOffset,
     Timedelta,
@@ -48,7 +49,6 @@ from pandas.core.dtypes.generic import (
 from pandas.core.dtypes.missing import notna
 
 from pandas.core._numba import executor
-from pandas.core.algorithms import factorize
 from pandas.core.apply import (
     ResamplerWindowApply,
     reconstruct_func,
@@ -69,7 +69,6 @@ from pandas.core.indexes.api import (
     PeriodIndex,
     TimedeltaIndex,
 )
-from pandas.core.reshape.concat import concat
 from pandas.core.util.numba_ import (
     get_jit_arguments,
     maybe_use_numba,
@@ -766,85 +765,168 @@ class BaseWindowGroupBy(BaseWindow):
         target: DataFrame | Series,
         other: DataFrame | Series | None,
         pairwise: bool | None,
-        func: Callable[[DataFrame | Series, DataFrame | Series], DataFrame | Series],
+        func: Callable[..., DataFrame | Series],
         numeric_only: bool,
     ) -> DataFrame | Series:
-        """
-        Apply the given pairwise function given 2 pandas objects (DataFrame/Series)
-        """
-        if target.ndim == 2:
-            # Manually drop the grouping column first
-            target = target.drop(columns=self._grouper.names, errors="ignore")
-        result = super()._apply_pairwise(target, other, pairwise, func, numeric_only)
-        # 1) Determine the levels + codes of the groupby levels
-        if other is not None and not all(
-            len(group) == len(other) for group in self._grouper.indices.values()
-        ):
-            # GH 42915
-            # len(other) != len(any group), so must reindex (expand) the result
-            # from flex_binary_moment to a "transform"-like result
-            # per groupby combination
-            old_result_len = len(result)
-            result = concat(
-                [
-                    result.take(gb_indices).reindex(result.index)
-                    for gb_indices in self._grouper.indices.values()
-                ]
+        # Align before grouping so that each match inherits the left row's group.
+        positions = rows = self._grouper.result_ilocs
+        output = target.index
+        expand = False
+        if other is not None:
+            if not isinstance(other, (ABCDataFrame, ABCSeries)):
+                raise ValueError("other must be a DataFrame or Series")
+            if numeric_only and other.ndim == 2:
+                other = self._make_numeric_only(other)
+            # _gotitem may have replaced the row labels with the "on" column.
+            if self.on is not None and not output.equals(other.index):
+                if other.index.equals(getattr(self._grouper, "axis", None)):
+                    output = other.index
+                elif self._win_freq_i8 is not None:
+                    raise ValueError(
+                        "'other' must have the same index as the rolling object "
+                        f"when rolling on column '{self.on}'."
+                    )
+            # GH 42915: a series broadcast over a common level can supply
+            # exactly one observation per row within each group.
+            expand = output.nlevels == other.index.nlevels or not all(
+                len(group) == len(other) for group in self._grouper.indices.values()
             )
-
-            gb_pairs = (
-                com.maybe_make_list(pair) for pair in self._grouper.indices.keys()
-            )
-            groupby_codes = []
-            groupby_levels = []
-            # e.g. [[1, 2], [4, 5]] as [[1, 4], [2, 5]]
-            for gb_level_pair in map(list, zip(*gb_pairs, strict=True)):
-                labels = np.repeat(np.array(gb_level_pair), old_result_len)
-                codes, levels = factorize(labels)
-                groupby_codes.append(codes)
-                groupby_levels.append(levels)
-        else:
-            # pairwise=True or len(other) == len(each group), so repeat
-            # the groupby labels by the number of columns in the original object
-            groupby_codes = self._grouper.codes
-            # error: Incompatible types in assignment (expression has type
-            # "List[Index]", variable has type "List[Union[ndarray, Index]]")
-            groupby_levels = self._grouper.levels  # type: ignore[assignment]
-
-            group_indices = self._grouper.indices.values()
-            if group_indices:
-                indexer = np.concatenate(list(group_indices))
+            if output.equals(other.index):
+                other = other.take(positions)
             else:
-                indexer = np.array([], dtype=np.intp)
+                labels = other.index
+                output, left, right = target.index.join(
+                    labels, how="left", sort=False, return_indexers=True
+                )
+                if left is not None:
+                    # A level join can reorder rows even without adding matches.
+                    # Sort by the original position within the grouped data.
+                    rank = np.full(len(target), -1, dtype=np.intp)
+                    rank[rows] = np.arange(len(rows), dtype=np.intp)
+                    positions, counts = groupsort_indexer(rank[left], len(rows))
+                    # The first bucket contains rows dropped by groupby.
+                    positions = positions[counts[0] :]
+                    rows = left[positions]
+                matches = positions if right is None else right[positions]
+                other = other._reindex_with_indexers(
+                    {0: (Index(range(len(rows))), matches)}, allow_dups=True
+                )
+                # Unmatched labels have no group. Append them only when the
+                # two indexes describe the same levels, not a level broadcast.
+                if (
+                    right is not None
+                    and labels.nlevels == target.index.nlevels == output.nlevels
+                ):
+                    # The last slot absorbs -1 (no match).
+                    unused = np.ones(len(labels) + 1, dtype=bool)
+                    unused[right] = False
+                    if unused[:-1].any():
+                        extra = labels[unused[:-1]]
+                        if (
+                            isinstance(extra, MultiIndex)
+                            and extra.names != output.names
+                        ):
+                            extra = extra.reorder_levels(output.names)
+                        output = output.append(extra)
 
-            if target.ndim == 1:
-                repeat_by = 1
-            else:
-                repeat_by = len(target.columns)
-            groupby_codes = [
-                np.repeat(c.take(indexer), repeat_by) for c in groupby_codes
-            ]
-        # 2) Determine the levels + codes of the result from super()._apply_pairwise
-        if isinstance(result.index, MultiIndex):
-            result_codes = list(result.index.codes)
-            result_levels = list(result.index.levels)
-            result_names = list(result.index.names)
+        target = super()._create_data(target.take(rows), numeric_only)
+        if other is None:
+            other = target
+            pairwise = True if pairwise is None else pairwise
         else:
-            idx_codes, idx_levels = factorize(result.index)
-            result_codes = [idx_codes]
-            result_levels = [idx_levels]
-            result_names = [result.index.name]
+            target = target.set_axis(other.index)
 
-            # 3) Create the resulting index by combining 1) + 2)
-        result_codes = groupby_codes + result_codes
-        result_levels = groupby_levels + result_levels
-        result_names = self._grouper.names + result_names
-
-        result_index = MultiIndex(
-            result_levels, result_codes, names=result_names, verify_integrity=False
+        # Derive bounds from the rows actually used. grouper.indices may omit
+        # retained NA groups, and a join can repeat rows within a group.
+        ids = self._grouper.ids[rows]
+        indexer = self._get_window_indexer()
+        assert isinstance(indexer, GroupByIndexer)
+        edges = np.flatnonzero(np.diff(ids)) + 1
+        indexer.groupby_indices = (
+            dict(enumerate(np.split(rows, edges))) if len(rows) else {}
         )
-        result.index = result_index
-        return result
+        func = partial(func, window_indexer=indexer)
+
+        # Compute on positions: flex_binary_moment otherwise sorts hierarchical
+        # columns and aligns duplicate labels a second time.
+        columns = None
+        symmetric = target is other
+        if pairwise and target.ndim == other.ndim == 2:
+            columns = other.columns
+            other = other.set_axis(range(len(other))).set_axis(
+                range(len(columns)), axis=1
+            )
+            target = other if symmetric else target.set_axis(range(len(target)))
+        if columns is not None and (target.empty or other.empty):
+            # Preserve the original columns when there are no pairs to compute.
+            from pandas import DataFrame
+
+            result = DataFrame(
+                index=range(len(rows) * len(columns)),
+                columns=target.columns,
+                dtype=float,
+            )
+        else:
+            result = flex_binary_moment(target, other, func, pairwise=bool(pairwise))
+        if symmetric and columns is not None:
+            result.columns = columns
+
+        keys = self._grouper.result_index
+        if not expand:
+            index = self._pairwise_result_index(
+                keys.take(ids), output.take(positions), columns, False
+            )
+            return result.set_axis(index)
+
+        # Convert the group ids to output offsets before allocating the result.
+        ids *= len(output)
+        ids += positions
+        index = self._pairwise_result_index(keys, output, columns, True)
+        width = len(columns) if columns is not None else 1
+        block = (width, *result.shape[1:])
+        size = len(keys) * len(output)
+        values: np.ndarray = np.full((size, *block), np.nan)
+        values[ids] = result.to_numpy().reshape(len(ids), *block)
+        values = values.reshape(len(index), *result.shape[1:])
+        if isinstance(result, ABCSeries):
+            return result._constructor(
+                values, index=index, name=result.name, copy=False
+            )
+        return result._constructor(
+            values, index=index, columns=result.columns, copy=False
+        )
+
+    @staticmethod
+    def _pairwise_result_index(
+        keys: Index,
+        rows: Index,
+        columns: Index | None,
+        expand: bool,
+    ) -> MultiIndex:
+        """Repeat index codes instead of materializing labels for every group."""
+        width = len(columns) if columns is not None else 1
+        nrows = len(rows)
+        size = nrows * width
+        groups = len(keys) if expand else 1
+        axes = [
+            (keys, 1, size if expand else width),
+            (rows, groups, width),
+        ]
+        if columns is not None:
+            axes.append((columns, groups * nrows, 1))
+
+        levels: list[Index] = []
+        codes: list[np.ndarray] = []
+        names: list[Hashable] = []
+        for axis, tiles, repeats in axes:
+            if not isinstance(axis, MultiIndex):
+                axis = MultiIndex.from_arrays([axis])
+            levels.extend(axis.levels)
+            names.extend(axis.names)
+            codes.extend(
+                np.tile(np.repeat(code, repeats), tiles) for code in axis.codes
+            )
+        return MultiIndex(levels, codes, names=names, verify_integrity=False)
 
     def _create_data(self, obj: NDFrameT, numeric_only: bool = False) -> NDFrameT:
         """
@@ -1924,10 +2006,11 @@ class RollingAndExpandingMixin(BaseWindow):
 
         from pandas import Series
 
-        def cov_func(x, y):
+        def cov_func(x, y, window_indexer=None):
             x_array = self._prep_values(x)
             y_array = self._prep_values(y)
-            window_indexer = self._get_pairwise_window_indexer(x)
+            if window_indexer is None:
+                window_indexer = self._get_pairwise_window_indexer(x)
             min_periods = (
                 self.min_periods
                 if self.min_periods is not None
@@ -1964,10 +2047,11 @@ class RollingAndExpandingMixin(BaseWindow):
 
         from pandas import Series
 
-        def corr_func(x, y):
+        def corr_func(x, y, window_indexer=None):
             x_array = self._prep_values(x)
             y_array = self._prep_values(y)
-            window_indexer = self._get_pairwise_window_indexer(x)
+            if window_indexer is None:
+                window_indexer = self._get_pairwise_window_indexer(x)
             min_periods = (
                 self.min_periods
                 if self.min_periods is not None

@@ -882,10 +882,11 @@ class ExponentialMovingWindow(BaseWindow):
 
         self._validate_numeric_only("cov", numeric_only)
 
-        def cov_func(x, y):
+        def cov_func(x, y, window_indexer=None):
             x_array = self._prep_values(x)
             y_array = self._prep_values(y)
-            window_indexer = self._get_window_indexer()
+            if window_indexer is None:
+                window_indexer = self._get_window_indexer()
             min_periods = (
                 self.min_periods
                 if self.min_periods is not None
@@ -975,10 +976,11 @@ class ExponentialMovingWindow(BaseWindow):
 
         self._validate_numeric_only("corr", numeric_only)
 
-        def cov_func(x, y):
+        def cov_func(x, y, window_indexer=None):
             x_array = self._prep_values(x)
             y_array = self._prep_values(y)
-            window_indexer = self._get_window_indexer()
+            if window_indexer is None:
+                window_indexer = self._get_window_indexer()
             min_periods = (
                 self.min_periods
                 if self.min_periods is not None
